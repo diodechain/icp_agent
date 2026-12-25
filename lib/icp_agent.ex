@@ -89,8 +89,114 @@ defmodule ICPAgent do
     [primary | rest]
   end
 
+  @http_months %{
+    "Jan" => 1,
+    "Feb" => 2,
+    "Mar" => 3,
+    "Apr" => 4,
+    "May" => 5,
+    "Jun" => 6,
+    "Jul" => 7,
+    "Aug" => 8,
+    "Sep" => 9,
+    "Oct" => 10,
+    "Nov" => 11,
+    "Dec" => 12
+  }
+
+  @http_date_regex ~r/^[A-Za-z]{3},\s+(\d{2})\s+([A-Za-z]{3})\s+(\d{4})\s+(\d{2}):(\d{2}):(\d{2})\s+GMT$/
+  @expiry_error_regex ~r/Minimum allowed expiry:\s*(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2})(?:\.\d+)?\s+UTC/
+
   def status do
     fetch("/api/v2/status", %{}, method: :get)
+  end
+
+  @doc """
+  Fetches the current UTC unix timestamp (seconds) from an ICP boundary node's
+  HTTP `Date` header on `GET /api/v2/status`. Does not require `ingress_expiry`.
+  """
+  def server_time do
+    server_time_with_fallback(host_candidates())
+  end
+
+  defp server_time_with_fallback([]) do
+    {:error, %Req.TransportError{reason: :nxdomain}}
+  end
+
+  defp server_time_with_fallback([base | rest]) do
+    case request_once(base <> "/api/v2/status", "", method: :get) do
+      {:error, %Req.TransportError{reason: :nxdomain}} ->
+        server_time_with_fallback(rest)
+
+      {:ok, ret} ->
+        case parse_http_date(ret.headers["date"]) do
+          {:ok, unix_seconds} -> {:ok, unix_seconds}
+          :error -> {:error, :invalid_date_header}
+        end
+
+      other ->
+        other
+    end
+  end
+
+  @doc """
+  Parses an RFC 1123 / IMF-fixdate HTTP `Date` header (binary or single-element list)
+  into `{:ok, unix_seconds}` or `:error`.
+  """
+  def parse_http_date([value]) when is_binary(value), do: parse_http_date(value)
+
+  def parse_http_date(value) when is_binary(value) do
+    with [_, day, mon, year, hour, min, sec] <- Regex.run(@http_date_regex, String.trim(value)),
+         month when is_integer(month) <- Map.get(@http_months, mon),
+         {:ok, date} <-
+           Date.new(String.to_integer(year), month, String.to_integer(day)),
+         {:ok, time} <-
+           Time.new(String.to_integer(hour), String.to_integer(min), String.to_integer(sec)),
+         {:ok, dt} <- DateTime.new(date, time, "Etc/UTC") do
+      {:ok, DateTime.to_unix(dt, :second)}
+    else
+      _ -> :error
+    end
+  end
+
+  def parse_http_date(_), do: :error
+
+  @doc """
+  Returns `true` when an ICP error message indicates an `ingress_expiry` rejection.
+  """
+  def expiry_error?(reason) when is_binary(reason) do
+    String.contains?(reason, "Invalid request expiry")
+  end
+
+  def expiry_error?(_), do: false
+
+  @doc """
+  Extracts the subnet's current UTC unix timestamp (seconds) from an ICP
+  `Invalid request expiry` rejection message.
+  """
+  def parse_expiry_error(reason) when is_binary(reason) do
+    with [_, date, time] <- Regex.run(@expiry_error_regex, reason),
+         {:ok, ndt} <- NaiveDateTime.from_iso8601("#{date}T#{time}"),
+         {:ok, dt} <- DateTime.from_naive(ndt, "Etc/UTC") do
+      {:ok, DateTime.to_unix(dt, :second)}
+    else
+      _ -> :error
+    end
+  end
+
+  def parse_expiry_error(_), do: :error
+
+  @doc """
+  Returns the current UTC timestamp in nanoseconds using the configured
+  `:icp_agent, :time_provider` callback (`fun/1` or `{module, function}`) when set,
+  falling back to `System.os_time(:nanosecond)`.
+  """
+  def current_time_ns do
+    case Application.get_env(:icp_agent, :time_provider) do
+      fun when is_function(fun, 1) -> fun.(:nanosecond)
+      {mod, fun} when is_atom(mod) and is_atom(fun) -> apply(mod, fun, [:nanosecond])
+      _ -> System.os_time(:nanosecond)
+    end
   end
 
   def domain_separator(name) do
@@ -105,7 +211,7 @@ defmodule ICPAgent do
   defp sign_query(wallet, query) do
     query =
       Map.merge(query, %{
-        "ingress_expiry" => trunc(System.os_time(:nanosecond) + @ingress_expiry_delta),
+        "ingress_expiry" => trunc(current_time_ns() + @ingress_expiry_delta),
         "sender" => cbor_bytes(wallet_id(wallet))
       })
 

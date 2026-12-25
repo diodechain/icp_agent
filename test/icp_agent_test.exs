@@ -103,6 +103,76 @@ defmodule ICPAgentTest do
     assert ICPAgent.wallet_from_pem(ICPAgent.wallet_private_pem(w)) == w
   end
 
+  describe "time provider" do
+    defmodule StubClock do
+      def now(:nanosecond), do: 1_766_625_231_000_000_000
+    end
+
+    setup do
+      on_exit(fn -> Application.delete_env(:icp_agent, :time_provider) end)
+      :ok
+    end
+
+    test "current_time_ns/0 falls back to System.os_time(:nanosecond)" do
+      Application.delete_env(:icp_agent, :time_provider)
+      before_ns = System.os_time(:nanosecond)
+      now_ns = ICPAgent.current_time_ns()
+      after_ns = System.os_time(:nanosecond)
+
+      assert now_ns >= before_ns and now_ns <= after_ns
+    end
+
+    test "current_time_ns/0 uses 1-arity function provider" do
+      expected = 1_700_000_000_000_000_000
+      Application.put_env(:icp_agent, :time_provider, fn :nanosecond -> expected end)
+
+      assert ICPAgent.current_time_ns() == expected
+    end
+
+    test "current_time_ns/0 uses {module, function} tuple provider" do
+      Application.put_env(:icp_agent, :time_provider, {StubClock, :now})
+
+      assert ICPAgent.current_time_ns() == 1_766_625_231_000_000_000
+    end
+  end
+
+  describe "parse_http_date/1" do
+    test "parses RFC 1123 binary and single-element list headers" do
+      assert ICPAgent.parse_http_date("Fri, 25 Dec 2026 01:08:26 GMT") == {:ok, 1_798_160_906}
+      assert ICPAgent.parse_http_date(["Fri, 25 Dec 2026 01:08:26 GMT"]) == {:ok, 1_798_160_906}
+    end
+
+    test "returns :error for invalid inputs" do
+      assert ICPAgent.parse_http_date(nil) == :error
+      assert ICPAgent.parse_http_date([]) == :error
+      assert ICPAgent.parse_http_date("not a date") == :error
+      assert ICPAgent.parse_http_date("Fri, 99 Dec 2026 01:08:26 GMT") == :error
+      assert ICPAgent.parse_http_date("Fri, 25 Foo 2026 01:08:26 GMT") == :error
+    end
+  end
+
+  describe "expiry_error?/1 and parse_expiry_error/1" do
+    @sample_error "Invalid request expiry: Specified ingress_expiry not within expected range: Minimum allowed expiry: 2026-12-25 00:54:54.935654645 UTC, Maximum allowed expiry: 2026-12-25 01:00:24.935654645 UTC, Provided expiry:        2026-12-25 08:57:23.168 UTC"
+
+    test "detects expiry errors and ignores unrelated errors" do
+      assert ICPAgent.expiry_error?(@sample_error)
+      refute ICPAgent.expiry_error?("timeout")
+      refute ICPAgent.expiry_error?(%Req.TransportError{reason: :nxdomain})
+      refute ICPAgent.expiry_error?(nil)
+    end
+
+    test "extracts minimum allowed expiry UTC unix seconds" do
+      assert ICPAgent.parse_expiry_error(@sample_error) == {:ok, 1_798_160_094}
+      assert ICPAgent.parse_expiry_error("Invalid request expiry: no timestamp") == :error
+      assert ICPAgent.parse_expiry_error(:other) == :error
+    end
+  end
+
+  test "server_time/0 returns UTC unix timestamp from boundary node" do
+    assert {:ok, unix_s} = ICPAgent.server_time()
+    assert is_integer(unix_s) and unix_s > 1_700_000_000
+  end
+
   for host <- ICPAgent.boundary_hosts() do
     test "boundary host #{host} responds to /api/v2/status" do
       System.put_env("ICP_DOMAIN", unquote(host))
