@@ -168,6 +168,67 @@ defmodule ICPAgentTest do
     end
   end
 
+  test "ICPAgent.status/0 reuses Req.Finch without invoking Req.FinchSupervisor" do
+    Application.ensure_all_started(:req)
+
+    {:ok, listen} =
+      :gen_tcp.listen(0, [:binary, packet: :http_bin, active: false, reuseaddr: true])
+
+    {:ok, port} = :inet.port(listen)
+    body = CBOR.encode(%CBOR.Tag{tag: 55_799, value: %{"replica_health_status" => "healthy"}})
+
+    server =
+      spawn_link(fn ->
+        resp =
+          "HTTP/1.1 200 OK\r\ncontent-type: application/cbor\r\ncontent-length: #{byte_size(body)}\r\nconnection: close\r\n\r\n#{body}"
+
+        drain_headers = fn drain, sock ->
+          case :gen_tcp.recv(sock, 0, 1_000) do
+            {:ok, :http_eoh} -> :ok
+            {:ok, _} -> drain.(drain, sock)
+            _ -> :ok
+          end
+        end
+
+        for _ <- 1..15 do
+          with {:ok, sock} <- :gen_tcp.accept(listen) do
+            drain_headers.(drain_headers, sock)
+            _ = :gen_tcp.send(sock, resp)
+            :gen_tcp.close(sock)
+          end
+        end
+      end)
+
+    prev_domain = System.get_env("ICP_DOMAIN")
+    System.put_env("ICP_DOMAIN", "http://127.0.0.1:#{port}")
+
+    try do
+      sup = Process.whereis(Req.FinchSupervisor)
+      children_before = DynamicSupervisor.which_children(sup) |> length()
+
+      assert %{"replica_health_status" => "healthy"} = ICPAgent.status()
+      {:reductions, r0} = Process.info(sup, :reductions)
+
+      for _ <- 1..10 do
+        assert %{"replica_health_status" => "healthy"} = ICPAgent.status()
+      end
+
+      {:reductions, r1} = Process.info(sup, :reductions)
+      children_after = DynamicSupervisor.which_children(sup) |> length()
+
+      assert r1 - r0 == 0
+      assert children_after == children_before
+    after
+      if prev_domain == nil,
+        do: System.delete_env("ICP_DOMAIN"),
+        else: System.put_env("ICP_DOMAIN", prev_domain)
+
+      Process.unlink(server)
+      Process.exit(server, :kill)
+      :gen_tcp.close(listen)
+    end
+  end
+
   test "server_time/0 returns UTC unix timestamp from boundary node" do
     assert {:ok, unix_s} = ICPAgent.server_time()
     assert is_integer(unix_s) and unix_s > 1_700_000_000
