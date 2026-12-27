@@ -448,7 +448,9 @@ defmodule ICPAgent do
       method: method,
       retry: retry,
       receive_timeout: timeout,
-      connect_options: [timeout: timeout],
+      # Mint's default TCP/SSL connect timeout is already 30_000 ms.
+      # Passing connect_options causes Req to bypass Req.Finch and call
+      # DynamicSupervisor.start_child(Req.FinchSupervisor, ...) on every request.
       headers: [content_type: "application/cbor"]
     ]
 
