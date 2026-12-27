@@ -182,8 +182,17 @@ defmodule ICPAgentTest do
         resp =
           "HTTP/1.1 200 OK\r\ncontent-type: application/cbor\r\ncontent-length: #{byte_size(body)}\r\nconnection: close\r\n\r\n#{body}"
 
+        drain_headers = fn drain, sock ->
+          case :gen_tcp.recv(sock, 0, 1_000) do
+            {:ok, :http_eoh} -> :ok
+            {:ok, _} -> drain.(drain, sock)
+            _ -> :ok
+          end
+        end
+
         for _ <- 1..15 do
           with {:ok, sock} <- :gen_tcp.accept(listen) do
+            drain_headers.(drain_headers, sock)
             _ = :gen_tcp.send(sock, resp)
             :gen_tcp.close(sock)
           end
